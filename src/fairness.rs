@@ -13,6 +13,9 @@
 //!     and `prediction_hash == compute_prediction_hash(game_id, params)` via
 //!     `rolly-game-core` (defense-in-depth; not a slot-circuit constraint but the
 //!     payout-circuit constraint caught early).
+//!   * Blackjack settle — the packed action list is zero-terminated and the
+//!     replayed round is over (`BlackjackActionsNotCanonical` /
+//!     `BlackjackRoundUnfinished`), as the payout circuit requires (FS-05).
 //!   * `slot_h` — the 11-element multiset commitment.
 
 use crate::flags::TxFlags;
@@ -247,6 +250,7 @@ fn dispatch_payout(
                 input.base_bet,
             )
             .ok_or(SlotRejection::PayoutMismatch)?;
+            crate::blackjack::check_settle(input.prediction_lo, input.prediction_hi, &result)?;
             if result.total_staked != bet {
                 return Err(SlotRejection::PayoutMismatch);
             }
@@ -759,27 +763,23 @@ mod tests {
 
     // ── Blackjack (shoe-derived payout, not random-derived) ──
 
-    #[test]
-    fn ihb_blackjack_payout_correct() {
-        use rolly_game_core::blackjack::ACTION_STAND;
+    const BJ_SERVER_SEED: [u64; 8] = [101, 202, 303, 404, 505, 606, 707, 808];
 
-        let ss = [101u64, 202, 303, 404, 505, 606, 707, 808];
-        let secret = [11u64, 22, 33, 44];
+    /// A blackjack IHB whose recorded stake and win are the native replay of
+    /// the packed action list, so only the checks under test can reject it.
+    fn bj_input(secret: [u64; 4], prediction_lo: u32, prediction_hi: u32) -> SlotInput {
+        let ss = BJ_SERVER_SEED;
         let base_bet = 1_000_000u64;
-
-        // Single STAND action, packed base-8 into prediction_lo (game_mode = 0
-        // for blackjack, exactly as the circuit derives the prediction hash).
-        let prediction_lo = ACTION_STAND as u32;
-        let prediction_hi = 0u32;
 
         // The slot records the TOTAL staked + the win, both from the replay.
         let round = crate::blackjack::compute_payout(
             &ss, &secret, prediction_lo, prediction_hi, base_bet,
         )
-        .expect("valid blackjack round");
+        .expect("valid action codes");
         let total_staked = round.total_staked;
-        let win = round.payout.win_amount;
 
+        // game_mode = 0 for blackjack, exactly as the circuit derives the
+        // prediction hash.
         let prediction_hash = hash::prediction_hash_standard(
             blackjack::BLACKJACK_GAME_ID as u64,
             0,
@@ -795,11 +795,11 @@ mod tests {
             secret,
         );
 
-        let inp = SlotInput {
+        SlotInput {
             tx_type: crate::TX_IN_HOUSE_BET,
             game_id: blackjack::BLACKJACK_GAME_ID,
             amount: total_staked,
-            win_amount: win,
+            win_amount: round.payout.win_amount,
             server_seed: ss,
             user_seed,
             old_seed_hash: hash::seed_hash_truncated(ss),
@@ -811,7 +811,31 @@ mod tests {
             prediction_hi,
             base_bet,
             ..SlotInput::default()
-        };
+        }
+    }
+
+    /// Whether the round dealt for `secret` is over after `actions`.
+    fn bj_finished(secret: [u64; 4], actions: &[u8]) -> bool {
+        let drawn = crate::blackjack::unfold_shoe(&BJ_SERVER_SEED, &secret);
+        blackjack::replay_full(&drawn, actions, 1).is_finished
+    }
+
+    /// First player secret in a small range whose round satisfies `pred`.
+    fn bj_find_secret(pred: impl Fn([u64; 4]) -> bool) -> [u64; 4] {
+        (0..1_000u64)
+            .map(|x| [x, 22, 33, 44])
+            .find(|&s| pred(s))
+            .expect("a matching round within the search range")
+    }
+
+    #[test]
+    fn ihb_blackjack_payout_correct() {
+        use rolly_game_core::blackjack::ACTION_STAND;
+
+        // Single STAND action, packed base-8 into prediction_lo.
+        let inp = bj_input([11, 22, 33, 44], ACTION_STAND as u32, 0);
+        let total_staked = inp.amount;
+        let win = inp.win_amount;
 
         let eff = check_fairness(&inp, &flags_ihb());
         assert!(eff.is_ok(), "valid blackjack IHB must pass: {eff:?}");
@@ -828,6 +852,55 @@ mod tests {
         let mut wrong_stake = inp.clone();
         wrong_stake.amount = total_staked + 1;
         assert!(check_fairness(&wrong_stake, &flags_ihb()).is_err());
+    }
+
+    // FS-05: every signed move commits to the action list up to that move at
+    // the same game nonce, so only the move that ends the round may settle.
+    #[test]
+    fn ihb_blackjack_rejects_unfinished_round() {
+        use rolly_game_core::blackjack::{pack_actions, ACTION_HIT, ACTION_STAND};
+
+        // The settle signed on Deal (no actions) for a deal without a natural.
+        let secret = bj_find_secret(|s| !bj_finished(s, &[]));
+        assert_eq!(
+            check_fairness(&bj_input(secret, 0, 0), &flags_ihb()),
+            Err(SlotRejection::BlackjackRoundUnfinished),
+        );
+
+        // A HIT that leaves the hand live, then the same round finished by STAND.
+        let secret = bj_find_secret(|s| !bj_finished(s, &[]) && !bj_finished(s, &[ACTION_HIT]));
+        let (lo, hi) = pack_actions(&[ACTION_HIT]);
+        assert_eq!(
+            check_fairness(&bj_input(secret, lo, hi), &flags_ihb()),
+            Err(SlotRejection::BlackjackRoundUnfinished),
+        );
+        let (lo, hi) = pack_actions(&[ACTION_HIT, ACTION_STAND]);
+        assert!(check_fairness(&bj_input(secret, lo, hi), &flags_ihb()).is_ok());
+
+        // A natural settles on the deal with no actions.
+        let secret = bj_find_secret(|s| bj_finished(s, &[]));
+        assert!(check_fairness(&bj_input(secret, 0, 0), &flags_ihb()).is_ok());
+    }
+
+    #[test]
+    fn ihb_blackjack_rejects_non_canonical_actions() {
+        use rolly_game_core::blackjack::{pack_actions, ACTION_HIT, ACTION_STAND};
+
+        // [HIT, 0, STAND]: the engine replays only [HIT].
+        let secret = bj_find_secret(|s| !bj_finished(s, &[ACTION_HIT]));
+        let (lo, hi) = pack_actions(&[ACTION_HIT, 0, ACTION_STAND]);
+        assert_eq!(
+            check_fairness(&bj_input(secret, lo, hi), &flags_ihb()),
+            Err(SlotRejection::BlackjackActionsNotCanonical),
+        );
+
+        // A finished round whose packing carries a bit beyond the 10 codes.
+        let secret = bj_find_secret(|s| !bj_finished(s, &[]));
+        let (lo, hi) = pack_actions(&[ACTION_STAND]);
+        assert_eq!(
+            check_fairness(&bj_input(secret, lo | 1 << 30, hi), &flags_ihb()),
+            Err(SlotRejection::BlackjackActionsNotCanonical),
+        );
     }
 
     // ── slot_h matches manual computation ──

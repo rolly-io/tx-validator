@@ -14,11 +14,12 @@
 //! this native shoe seed against the circuit's.
 
 use rolly_game_core::blackjack::{
-    deal_shoe, replay_full, unpack_actions, BlackjackResult, ACTION_HIT, ACTION_INSURANCE_DECLINE,
-    MAX_CARDS,
+    deal_shoe, pack_actions, replay_full, unpack_actions, BlackjackResult, ACTION_HIT,
+    ACTION_INSURANCE_DECLINE, MAX_CARDS,
 };
 
 use crate::hash::poseidon2;
+use crate::SlotRejection;
 
 /// Reconstruct the 30 dealt rank codes.
 ///
@@ -63,6 +64,32 @@ pub fn compute_payout(
     Some(replay_full(&drawn, &actions, base_bet))
 }
 
+/// Reject a packed action list the payout circuit does not accept.
+///
+/// The circuit packs `MAX_ACTIONS` three-bit codes and forbids a non-zero code
+/// after a zero, so the only valid packing is the one [`pack_actions`] builds
+/// from the zero-terminated prefix [`unpack_actions`] returns.
+pub fn check_action_list(prediction_lo: u32, prediction_hi: u32) -> Result<(), SlotRejection> {
+    if pack_actions(&unpack_actions(prediction_lo, prediction_hi)) != (prediction_lo, prediction_hi) {
+        return Err(SlotRejection::BlackjackActionsNotCanonical);
+    }
+    Ok(())
+}
+
+/// Reject a settle the payout circuit does not accept: the action list must be
+/// canonical and the replayed round must be over.
+pub fn check_settle(
+    prediction_lo: u32,
+    prediction_hi: u32,
+    result: &BlackjackResult,
+) -> Result<(), SlotRejection> {
+    check_action_list(prediction_lo, prediction_hi)?;
+    if !result.is_finished {
+        return Err(SlotRejection::BlackjackRoundUnfinished);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +115,32 @@ mod tests {
             compute_payout(&ss, &us, 7, 0, 1_000_000).is_none(),
             "action code 7 must be rejected, not panic replay",
         );
+    }
+
+    #[test]
+    fn check_action_list_requires_zero_termination() {
+        use rolly_game_core::blackjack::{ACTION_DOUBLE, ACTION_HIT, MAX_ACTIONS};
+
+        for actions in [&[][..], &[ACTION_STAND], &[ACTION_HIT, ACTION_STAND], &[ACTION_HIT; MAX_ACTIONS]] {
+            let (lo, hi) = pack_actions(actions);
+            assert_eq!(check_action_list(lo, hi), Ok(()), "{actions:?}");
+        }
+        for actions in [&[0, ACTION_STAND][..], &[ACTION_HIT, 0, ACTION_DOUBLE]] {
+            let (lo, hi) = pack_actions(actions);
+            assert_eq!(
+                check_action_list(lo, hi),
+                Err(SlotRejection::BlackjackActionsNotCanonical),
+                "{actions:?}",
+            );
+        }
+        // A zero last code of `lo` followed by codes in `hi`.
+        let mut gap = [ACTION_HIT; MAX_ACTIONS];
+        gap[MAX_ACTIONS / 2 - 1] = 0;
+        let (lo, hi) = pack_actions(&gap);
+        assert_eq!(check_action_list(lo, hi), Err(SlotRejection::BlackjackActionsNotCanonical));
+        // Bits beyond the ten three-bit codes of a limb.
+        assert_eq!(check_action_list(1 << 30, 0), Err(SlotRejection::BlackjackActionsNotCanonical));
+        assert_eq!(check_action_list(ACTION_STAND as u32, 1 << 31), Err(SlotRejection::BlackjackActionsNotCanonical));
     }
 
     #[test]

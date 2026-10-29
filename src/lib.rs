@@ -291,6 +291,15 @@ pub enum SlotRejection {
     /// `win_amount != compute_payout(...)` or the `prediction_hash` does not
     /// match the raw game params (payout defense-in-depth layer).
     PayoutMismatch,
+    /// Blackjack: the packed action list is not the zero-terminated packing
+    /// the payout circuit accepts (a non-zero code after a zero, or bits beyond
+    /// the `MAX_ACTIONS` three-bit codes). The engine replays only the prefix
+    /// before the first zero, so such a list would be read differently.
+    BlackjackActionsNotCanonical,
+    /// Blackjack: the replayed round is not over (neither a cashout nor a loss).
+    /// Every signed move commits to the action list up to that move, so only
+    /// the move that ends the round may settle (FS-05).
+    BlackjackRoundUnfinished,
     /// `Poseidon2(server_seed)[0..3] != crash_seed_hash` on crash_settle: the
     /// revealed seed does not match the house-account (leaf 0) commitment fixed
     /// at round start (native mirror of the circuit's reveal→commit check).
@@ -463,15 +472,21 @@ fn verify_current_root(input: &SlotInput) -> Result<(), SlotRejection> {
 /// `new_tl = old_tl + add_full - sub_full`. Real liability is a non-wrapping
 /// `u64` (bounded by deposits), so any add overflow or sub underflow is a
 /// rejection rather than a silent field wrap — the validator catches it before
-/// the value is chained into the next slot.
+/// the value is chained into the next slot. The circuit carries TL as one
+/// field element and packs it canonically (FS-04), so a TL in `[p, 2^64)` is
+/// rejected as well.
 pub(crate) fn compute_new_tl(
     old_tl: u64,
     add_full: u64,
     sub_full: u64,
 ) -> Result<u64, SlotRejection> {
+    if !field::is_canonical(old_tl) {
+        return Err(SlotRejection::TlOverflow);
+    }
     old_tl
         .checked_add(add_full)
         .and_then(|after_add| after_add.checked_sub(sub_full))
+        .filter(|&new_tl| field::is_canonical(new_tl))
         .ok_or(SlotRejection::TlOverflow)
 }
 
@@ -825,6 +840,15 @@ mod tests {
             Err(SlotRejection::TlOverflow)
         );
         assert_eq!(compute_new_tl(10, 0, 11), Err(SlotRejection::TlOverflow));
+    }
+
+    #[test]
+    fn compute_new_tl_rejects_non_canonical_tl() {
+        let p = field::GOLDILOCKS_P;
+        assert_eq!(compute_new_tl(0, p - 1, 0), Ok(p - 1));
+        // FS-04: a single credit of `p − x` would wrap TL to `old − x` in the field.
+        assert_eq!(compute_new_tl(100, p - 10, 0), Err(SlotRejection::TlOverflow));
+        assert_eq!(compute_new_tl(p, 0, 1), Err(SlotRejection::TlOverflow));
     }
 
     // ── Two-lane nonce arithmetic (pure, no tree) ──
