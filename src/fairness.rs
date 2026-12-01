@@ -883,6 +883,24 @@ mod tests {
     }
 
     #[test]
+    fn ihb_blackjack_declined_insurance_vs_dealer_natural_settles() {
+        use rolly_game_core::blackjack::{pack_actions, ACTION_INSURANCE_DECLINE};
+
+        // Dealer Ace over a ten-value hole, no player natural: declining
+        // insurance ends the round on the peek with the base bet lost.
+        let secret = bj_find_secret(|s| {
+            let d = crate::blackjack::unfold_shoe(&BJ_SERVER_SEED, &s);
+            let player_natural = (d[0] == 0 && d[1] >= 9) || (d[1] == 0 && d[0] >= 9);
+            d[2] == 0 && d[3] >= 9 && !player_natural
+        });
+        let (lo, hi) = pack_actions(&[ACTION_INSURANCE_DECLINE]);
+        let inp = bj_input(secret, lo, hi);
+        assert_eq!(inp.amount, inp.base_bet);
+        assert_eq!(inp.win_amount, 0);
+        assert!(check_fairness(&inp, &flags_ihb()).is_ok());
+    }
+
+    #[test]
     fn ihb_blackjack_rejects_non_canonical_actions() {
         use rolly_game_core::blackjack::{pack_actions, ACTION_HIT, ACTION_STAND};
 
